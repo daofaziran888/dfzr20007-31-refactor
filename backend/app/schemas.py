@@ -29,3 +29,13 @@ class EntryPayload(BaseModel):
 class ActionPayload(BaseModel):
     action: str
     remark: str | None = None
+
+
+class BoatDispatchPayload(BaseModel):
+    """复测船派船/凭据类接口的请求体。"""
+    event_id: int
+    boat_id: str | None = None
+
+
+class BoatVoucherPayload(BaseModel):
+    event_id: int

@@ -59,6 +59,47 @@ def parse_numeric(value: Any) -> float | None:
         return None
 
 
+# pH 值上界：规则里只配置下界阈值，上界固定为 9.0（实测高于上界同样触发）
+PH_UPPER_BOUND = 9.0
+
+# 指标 → 水质检测字段映射
+_INDICATOR_FIELD_MAP = {
+    "pH值": "pH值",
+    "溶解氧": "溶解氧",
+    "氨氮浓度": "氨氮浓度",
+    "藻类密度": "藻类密度",
+}
+
+
+def _build_trigger_evidence(
+    rule: dict[str, Any],
+    indicator: str,
+    threshold_val: float,
+    actual_val: float,
+) -> dict[str, Any]:
+    """按统一结构组装一条触发规则结果，各指标共用同一份证据字段。"""
+    return {
+        "rule_id": rule.get("id"),
+        "rule_indicator": indicator,
+        "threshold": threshold_val,
+        "actual_value": actual_val,
+        "trigger_level": rule.get("触发等级", "一般"),
+        "notify_target": rule.get("通知对象", ""),
+    }
+
+
+def _is_indicator_triggered(indicator: str, actual_val: float, threshold_val: float) -> bool:
+    """各指标的比较方向集中在此：pH 保上下界、溶解氧就低、其余就高。"""
+    if indicator == "pH值":
+        # pH值：低于阈值下界或高于固定上界都视为异常
+        return actual_val < threshold_val or actual_val > PH_UPPER_BOUND
+    if indicator == "溶解氧":
+        # 溶解氧：低于阈值视为异常（越低越差）
+        return actual_val < threshold_val
+    # 其他指标（氨氮等）：超过阈值触发（越高越差）
+    return actual_val > threshold_val
+
+
 def check_water_quality_threshold(
     water_quality_entry: dict[str, Any],
     alert_rules: list[dict[str, Any]],
@@ -67,7 +108,8 @@ def check_water_quality_threshold(
 
     交叉模块流程：水质检测 × 预警规则 → 预警事件
     对每条已确认的预警规则，逐一校验水质指标是否超标。
-    返回触发的规则列表（含实际数值）。
+    返回触发的规则列表（含实际数值），顺序与规则遍历顺序一致。
+    未确认（草稿/待确认/已撤回）的规则不参与判定。
     """
     triggered = []
     for rule in alert_rules:
@@ -78,51 +120,13 @@ def check_water_quality_threshold(
         if threshold_val is None:
             continue
 
-        # 根据指标名称匹配水质中的字段
-        indicator_map = {
-            "pH值": "pH值",
-            "溶解氧": "溶解氧",
-            "氨氮浓度": "氨氮浓度",
-            "藻类密度": "藻类密度",
-        }
-        field = indicator_map.get(indicator, indicator)
+        field = _INDICATOR_FIELD_MAP.get(indicator, indicator)
         actual_val = parse_numeric(water_quality_entry.get(field))
         if actual_val is None:
             continue
 
-        # pH值特殊处理：正常范围 6-9，低于6或高于9视为异常
-        if indicator == "pH值":
-            if actual_val < threshold_val or actual_val > 9.0:
-                triggered.append({
-                    "rule_id": rule.get("id"),
-                    "rule_indicator": indicator,
-                    "threshold": threshold_val,
-                    "actual_value": actual_val,
-                    "trigger_level": rule.get("触发等级", "一般"),
-                    "notify_target": rule.get("通知对象", ""),
-                })
-        elif indicator == "溶解氧":
-            # 溶解氧：低于阈值视为异常（越低越差）
-            if actual_val < threshold_val:
-                triggered.append({
-                    "rule_id": rule.get("id"),
-                    "rule_indicator": indicator,
-                    "threshold": threshold_val,
-                    "actual_value": actual_val,
-                    "trigger_level": rule.get("触发等级", "一般"),
-                    "notify_target": rule.get("通知对象", ""),
-                })
-        else:
-            # 其他指标：超过阈值触发（氨氮等越高越差）
-            if actual_val > threshold_val:
-                triggered.append({
-                    "rule_id": rule.get("id"),
-                    "rule_indicator": indicator,
-                    "threshold": threshold_val,
-                    "actual_value": actual_val,
-                    "trigger_level": rule.get("触发等级", "一般"),
-                    "notify_target": rule.get("通知对象", ""),
-                })
+        if _is_indicator_triggered(indicator, actual_val, threshold_val):
+            triggered.append(_build_trigger_evidence(rule, indicator, threshold_val, actual_val))
     return triggered
 
 
@@ -157,6 +161,92 @@ def auto_create_alert_event(
     }
     rows.append(event)
     return event
+
+
+# ============================================================
+# 水质预警原轮次办理：可恢复的多事件回包 + 复测船凭据
+# ============================================================
+
+def _quality_round_service():
+    # 延迟导入：quality_round 反向依赖本引擎的核对与建事件函数
+    from app.services.quality_round import quality_round_service
+    return quality_round_service
+
+
+def run_quality_alert_round(
+    quality_id: int,
+    *,
+    fail_after_events: int | None = None,
+) -> dict[str, Any]:
+    """对一轮检测收拢触发结果、固化原轮证据并逐张写入预警草稿。"""
+    quality_entry = _store().find("water_quality", quality_id)
+    if quality_entry is None:
+        raise ValueError(f"水质检测记录{quality_id}不存在")
+    return _quality_round_service().run_round(
+        quality_entry, fail_after_events=fail_after_events)
+
+
+def resume_quality_alert_round(
+    quality_id: int,
+    *,
+    fail_after_events: int | None = None,
+) -> dict[str, Any]:
+    """从原检测续办：按原轮快照补齐缺失草稿，不按当前阈值重算。"""
+    quality_entry = _store().find("water_quality", quality_id)
+    if quality_entry is None:
+        raise ValueError(f"水质检测记录{quality_id}不存在")
+    return _quality_round_service().resume_round(
+        quality_entry, fail_after_events=fail_after_events)
+
+
+def get_quality_alert_round(quality_id: int) -> dict[str, Any] | None:
+    """回查一轮检测的原轮办理记录（含快照、命中顺序、草稿、船凭据）。"""
+    return _quality_round_service().get_round(quality_id)
+
+
+def get_quality_round_by_event(event_id: int) -> dict[str, Any] | None:
+    """预警事件反查所属原轮次。"""
+    return _quality_round_service().get_round_by_event(event_id)
+
+
+def list_round_completed_drafts(quality_id: int) -> list[dict[str, Any]]:
+    """原轮已生成的预警草稿/事件。"""
+    return _quality_round_service().completed_drafts(quality_id)
+
+
+def list_round_missing_drafts(quality_id: int) -> list[dict[str, Any]]:
+    """原轮未办成的草稿（仍以原轮触发规则结果为准）。"""
+    return _quality_round_service().missing_drafts(quality_id)
+
+
+def get_round_recovery_plan(quality_id: int) -> dict[str, Any]:
+    """未办成草稿的追回方案。"""
+    return _quality_round_service().recovery_plan(quality_id)
+
+
+def dispatch_retest_boat(quality_id: int, boat_id: str, event_id: int) -> dict[str, Any]:
+    """首张事件接走本轮唯一复测船。"""
+    return _quality_round_service().dispatch_boat(quality_id, boat_id, event_id)
+
+
+def issue_round_boat_voucher(quality_id: int, event_id: int) -> dict[str, Any]:
+    """向第二张事件补发只限原轮的派船凭据。"""
+    return _quality_round_service().issue_round_voucher(quality_id, event_id)
+
+
+def claim_retest_boat_with_voucher(quality_id: int, event_id: int) -> dict[str, Any]:
+    """第二张事件凭原轮凭据领船。"""
+    return _quality_round_service().claim_boat_with_voucher(quality_id, event_id)
+
+
+def return_boat_receipt(quality_id: int, event_id: int) -> dict[str, Any]:
+    """第一张事件交回回港凭据。"""
+    return _quality_round_service().return_boat_receipt(quality_id, event_id)
+
+
+def get_retest_boat_status(quality_id: int) -> dict[str, Any]:
+    """补办时刻：负责事件、可开始复测的事件、回执状态。"""
+    return _quality_round_service().retest_status(quality_id)
 
 
 # ============================================================

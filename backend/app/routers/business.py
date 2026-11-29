@@ -6,7 +6,6 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 
 from app.business_engine import (
-    auto_create_alert_event,
     auto_create_eco_restore_from_rectify,
     auto_create_rectify_from_public_report,
     auto_create_rectify_order_from_discharge,
@@ -14,18 +13,30 @@ from app.business_engine import (
     check_discharge_exceedance,
     check_rectify_deadline,
     check_station_maintenance_overdue,
-    check_water_quality_threshold,
+    claim_retest_boat_with_voucher,
     create_justice_case_from_patrol,
     create_pollution_source_from_patrol,
     create_sample_point_for_water_body,
     cross_module_dashboard,
+    dispatch_retest_boat,
     get_algae_trend_for_water_body,
+    get_quality_alert_round,
+    get_quality_round_by_event,
+    get_retest_boat_status,
+    get_round_recovery_plan,
     get_station_context_for_water_quality,
+    issue_round_boat_voucher,
     link_restore_check_to_water_quality,
     link_sediment_to_eco_restore,
+    list_round_completed_drafts,
+    list_round_missing_drafts,
     modules_for_persona,
     persona_for_module,
+    resume_quality_alert_round,
+    return_boat_receipt,
+    run_quality_alert_round,
 )
+from app.schemas import BoatDispatchPayload, BoatVoucherPayload
 from app.store import store
 
 router = APIRouter(prefix="/api/biz", tags=["业务引擎"])
@@ -65,26 +76,131 @@ def check_quality_threshold(quality_id: int) -> dict[str, Any]:
     """对指定水质检测记录运行全部预警规则，返回触发情况。
 
     交叉模块：水质检测 × 预警规则 → 预警事件
+    触发规则结果在原轮次一次性收拢并固化规则快照，预警事件按命中顺序逐张
+    写入；同一轮重复调用直接回查原轮，不按当前阈值重复组装或重复建事件。
+    响应字段与历史版本保持一致。
     """
     quality_entry = store.find("water_quality", quality_id)
     if quality_entry is None:
         raise HTTPException(status_code=404, detail=f"水质检测记录{quality_id}不存在")
 
-    alert_rules = store.rows("alert_rule")
-    triggered = check_water_quality_threshold(quality_entry, alert_rules)
-
-    events_created = []
-    for rule in triggered:
-        event = auto_create_alert_event(quality_entry, rule)
-        events_created.append(event)
+    round_row = run_quality_alert_round(quality_id)
+    events_created = [
+        store.find("alert_event", link["event_id"])
+        for link in round_row["event_links"]
+        if store.find("alert_event", link["event_id"]) is not None
+    ]
 
     return {
         "quality_id": quality_id,
-        "rules_checked": len(alert_rules),
-        "triggered_count": len(triggered),
-        "triggered_rules": triggered,
+        "rules_checked": round_row["rules_checked"],
+        "triggered_count": len(round_row["triggered_rules"]),
+        "triggered_rules": round_row["triggered_rules"],
         "events_created": events_created,
     }
+
+
+@router.post("/resume-quality-alert-round/{quality_id}")
+def resume_quality_alert_round_api(quality_id: int) -> dict[str, Any]:
+    """从原检测详情页续办中断轮次：按原轮快照补齐缺失草稿。
+
+    运维调整阈值后，续办仍以原轮固化的触发规则结果为准，不会用新阈值给
+    原轮次凑事件，也不会改动已经签发或已生成的事件。
+    """
+    quality_entry = store.find("water_quality", quality_id)
+    if quality_entry is None:
+        raise HTTPException(status_code=404, detail=f"水质检测记录{quality_id}不存在")
+
+    round_row = resume_quality_alert_round(quality_id)
+    return {
+        "quality_id": quality_id,
+        "round_id": round_row["round_id"],
+        "round_status": round_row["round_status"],
+        "triggered_rules": round_row["triggered_rules"],
+        "events_created": [
+            store.find("alert_event", link["event_id"])
+            for link in round_row["event_links"]
+            if store.find("alert_event", link["event_id"]) is not None
+        ],
+        "missing_drafts": list_round_missing_drafts(quality_id),
+        "recovery_plan": get_round_recovery_plan(quality_id),
+    }
+
+
+@router.get("/quality-alert-round/{quality_id}")
+def quality_alert_round_detail(quality_id: int) -> dict[str, Any]:
+    """回查原轮次：固化快照、命中顺序、已完成草稿、缺失草稿与追回方案。"""
+    round_row = get_quality_alert_round(quality_id)
+    if round_row is None:
+        raise HTTPException(status_code=404, detail=f"检测{quality_id}没有可回查的预警原轮次")
+    return {
+        "round": round_row,
+        "completed_drafts": list_round_completed_drafts(quality_id),
+        "missing_drafts": list_round_missing_drafts(quality_id),
+        "recovery_plan": get_round_recovery_plan(quality_id),
+    }
+
+
+@router.get("/alert-event/{event_id}/source-round")
+def alert_event_source_round(event_id: int) -> dict[str, Any]:
+    """预警事件回查所属原轮次，支撑受理中草稿签发后的原轮回查。"""
+    if store.find("alert_event", event_id) is None:
+        raise HTTPException(status_code=404, detail=f"预警事件{event_id}不存在")
+    round_row = get_quality_round_by_event(event_id)
+    if round_row is None:
+        raise HTTPException(status_code=404, detail=f"事件{event_id}未关联预警原轮次")
+    return {"event_id": event_id, "round": round_row}
+
+
+@router.post("/quality-alert-round/{quality_id}/dispatch-boat")
+def dispatch_retest_boat_api(quality_id: int, payload: BoatDispatchPayload) -> dict[str, Any]:
+    """首张事件接走本轮唯一复测船。"""
+    if not payload.boat_id:
+        raise HTTPException(status_code=400, detail="派船必须提供 boat_id")
+    try:
+        round_row = dispatch_retest_boat(quality_id, payload.boat_id, payload.event_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"quality_id": quality_id, "round": round_row}
+
+
+@router.post("/quality-alert-round/{quality_id}/boat-voucher")
+def issue_boat_voucher_api(quality_id: int, payload: BoatVoucherPayload) -> dict[str, Any]:
+    """阈值更新后向第二张事件补发只限原轮的派船凭据。"""
+    try:
+        round_row = issue_round_boat_voucher(quality_id, payload.event_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"quality_id": quality_id, "round": round_row}
+
+
+@router.post("/quality-alert-round/{quality_id}/claim-boat")
+def claim_boat_api(quality_id: int, payload: BoatVoucherPayload) -> dict[str, Any]:
+    """续办时第二张事件先凭原轮凭据领船。"""
+    try:
+        round_row = claim_retest_boat_with_voucher(quality_id, payload.event_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"quality_id": quality_id, "round": round_row}
+
+
+@router.post("/quality-alert-round/{quality_id}/return-receipt")
+def return_receipt_api(quality_id: int, payload: BoatVoucherPayload) -> dict[str, Any]:
+    """第一张事件随后交回回港凭据。"""
+    try:
+        round_row = return_boat_receipt(quality_id, payload.event_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"quality_id": quality_id, "round": round_row}
+
+
+@router.get("/quality-alert-round/{quality_id}/retest-status")
+def retest_boat_status_api(quality_id: int) -> dict[str, Any]:
+    """补办时刻查询：负责事件、哪张能开始复测、回港凭据状态。"""
+    try:
+        return get_retest_boat_status(quality_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 # ============================================================
